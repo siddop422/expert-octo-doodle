@@ -71,8 +71,25 @@ jobs:
             if ($bytes.Length -lt 44 -or [Text.Encoding]::ASCII.GetString($bytes,0,4) -ne "RIFF") {
               throw "Generated voice $i is not a valid WAV file."
             }
-            if ([Text.Encoding]::ASCII.GetString($bytes,36,4) -ne "data") {
-              throw "Voice $i does not use the 44-byte PCM WAV header expected by the game."
+            $pos = 12
+            $dataOffset = -1
+            $formatOk = $false
+            while ($pos + 8 -le $bytes.Length) {
+              $chunkName = [Text.Encoding]::ASCII.GetString($bytes,$pos,4)
+              $chunkLength = [BitConverter]::ToUInt32($bytes,$pos + 4)
+              if ($chunkLength -gt ($bytes.Length - $pos - 8)) { break }
+              if ($chunkName -eq "fmt " -and $chunkLength -ge 16) {
+                $tag = [BitConverter]::ToUInt16($bytes,$pos + 8)
+                $channels = [BitConverter]::ToUInt16($bytes,$pos + 10)
+                $rate = [BitConverter]::ToUInt32($bytes,$pos + 12)
+                $bits = [BitConverter]::ToUInt16($bytes,$pos + 22)
+                $formatOk = ($tag -eq 1 -and $channels -eq 1 -and $rate -eq 24000 -and $bits -eq 16)
+              }
+              if ($chunkName -eq "data") { $dataOffset = $pos + 8; break }
+              $pos += 8 + $chunkLength + ($chunkLength -band 1)
+            }
+            if (-not $formatOk -or $dataOffset -lt 0) {
+              throw "Voice $i is not 24 kHz, 16-bit mono PCM WAV."
             }
             $rc.Add(('{0} RCDATA "voices/{0}.wav"' -f (100 + $i)))
           }
@@ -122,11 +139,31 @@ jobs:
           '@
           $source = $playRx.Replace($source, $playReplacement, 1)
 
-          $oldVoice = ' play(0,(const short*)(d+44),(SizeofResource(0,r)-44)/2,1.3f);'
-          if (-not $source.Contains($oldVoice)) { throw "Could not locate the v13 voice() playback call." }
-          $newVoice = ' bool radio=(i==22||i==23||(i>=32&&i<=40));' + [Environment]::NewLine +
-                      ' play(0,(const short*)(d+44),(SizeofResource(0,r)-44)/2,1.3f,radio);'
-          $source = $source.Replace($oldVoice, $newVoice)
+          $voicePattern = 'void voice\\(int i\\)\\{.*?msgT=3;\\}'
+          $voiceRx = [regex]::new($voicePattern, [Text.RegularExpressions.RegexOptions]::Singleline)
+          if ($voiceRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the v13 voice() function." }
+          $voiceReplacement = @'
+          void voice(int i){
+           HRSRC r=FindResourceA(0,MAKEINTRESOURCEA(100+i),(LPCSTR)RT_RCDATA);
+           if(!r)return;
+           HGLOBAL h=LoadResource(0,r);
+           const BYTE*d=(const BYTE*)LockResource(h);
+           DWORD size=SizeofResource(0,r),pos=12,chunk=0;
+           const short*pcm=0;int samples=0;
+           while(pos+8<=size){
+            memcpy(&chunk,d+pos+4,4);
+            if(chunk>size-pos-8)break;
+            if(!memcmp(d+pos,"data",4)){pcm=(const short*)(d+pos+8);samples=(int)(chunk/2);break;}
+            pos+=8+chunk+(chunk&1);
+           }
+           if(pcm&&samples>0){
+            bool radio=(i==22||i==23||(i>=32&&i<=40));
+            play(0,pcm,samples,1.3f,radio);
+           }
+           snprintf(msg,sizeof msg,"%s",LN[i]);msgT=3;
+          }
+          '@
+          $source = $voiceRx.Replace($source, $voiceReplacement, 1)
 
           $bangPattern = 'void bang\(float len,float vol\)\{.*?nx=nx<11\?nx\+1:3;\}'
           $bangRx = [regex]::new($bangPattern, [Text.RegularExpressions.RegexOptions]::Singleline)
