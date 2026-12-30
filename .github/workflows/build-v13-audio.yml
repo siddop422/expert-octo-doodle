@@ -139,7 +139,7 @@ jobs:
           '@
           $source = $playRx.Replace($source, $playReplacement, 1)
 
-$voicePattern = 'void voice\(int i\)\{.*?msgT=3;\}'
+          $voicePattern = 'void voice\(int i\)\{.*?msgT=3;\}'
           $voiceRx = [regex]::new($voicePattern, [Text.RegularExpressions.RegexOptions]::Singleline)
           if ($voiceRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the v13 voice() function." }
           $voiceReplacement = @'
