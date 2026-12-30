@@ -1,0 +1,231 @@
+name: Build BREACH Zero Hour v13 (ElevenLabs + radio)
+
+on:
+  push:
+    branches:
+      - build-v13-elevenlabs-radio
+    paths:
+      - "audio-parts/READY"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out V13 source and ElevenLabs assets
+        uses: actions/checkout@v4
+
+      - name: Reassemble and validate ElevenLabs voice archive
+        shell: pwsh
+        run: |
+          $parts = @(Get-ChildItem "audio-parts/part*.b64" | Sort-Object Name)
+          if ($parts.Count -ne 18) {
+            throw "Expected 18 ElevenLabs archive parts, found $($parts.Count)."
+          }
+          $builder = [Text.StringBuilder]::new()
+          foreach ($part in $parts) {
+            [void]$builder.Append([IO.File]::ReadAllText($part.FullName).Trim())
+          }
+          $base64 = $builder.ToString()
+          if ($base64.Length -ne 238320) {
+            throw "ElevenLabs archive length mismatch: expected 238320, found $($base64.Length)."
+          }
+          $archive = Join-Path $env:RUNNER_TEMP "elevenlabs-voices-opus16.zip"
+          [IO.File]::WriteAllBytes($archive, [Convert]::FromBase64String($base64))
+          $assetDir = Join-Path $env:RUNNER_TEMP "elevenlabs-assets"
+          Expand-Archive -LiteralPath $archive -DestinationPath $assetDir -Force
+          $voiceDir = Join-Path $assetDir "el-opus16"
+          $clips = @(Get-ChildItem -LiteralPath $voiceDir -Filter "*.opus")
+          if ($clips.Count -ne 52) {
+            throw "Expected 52 genuine ElevenLabs clips; found $($clips.Count)."
+          }
+          for ($i = 0; $i -lt 52; $i++) {
+            $expected = "{0}.opus" -f (100 + $i)
+            if (-not (Test-Path (Join-Path $voiceDir $expected))) {
+              throw "Missing original ElevenLabs clip: $expected"
+            }
+          }
+          "ELEVENLABS_ASSET_DIR=$voiceDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Validated all 52 original ElevenLabs voice recordings."
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          ffmpeg -version | Select-Object -First 1
+
+      - name: Convert ElevenLabs voices to embedded PCM WAV resources
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "voices" | Out-Null
+          $resourceLines = [System.Collections.Generic.List[string]]::new()
+          $resourceLines.Add("LANGUAGE 9, 1")
+          for ($i = 0; $i -lt 52; $i++) {
+            $id = 100 + $i
+            $source = Join-Path $env:ELEVENLABS_ASSET_DIR ("{0}.opus" -f $id)
+            $target = Join-Path "voices" ("{0}.wav" -f $id)
+            ffmpeg -nostdin -hide_banner -loglevel error -y -i $source -ar 24000 -ac 1 -c:a pcm_s16le $target
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $target)) {
+              throw "Could not convert original ElevenLabs clip $id."
+            }
+            $wav = [IO.File]::ReadAllBytes($target)
+            if ($wav.Length -lt 44 -or [Text.Encoding]::ASCII.GetString($wav,0,4) -ne "RIFF") {
+              throw "Converted ElevenLabs clip $id is not a valid PCM WAV."
+            }
+            $resourceLines.Add(('{0} RCDATA "voices/{0}.wav"' -f $id))
+          }
+          [IO.File]::WriteAllLines("voices.rc", $resourceLines, [Text.UTF8Encoding]::new($false))
+          Write-Host "Prepared all 52 ElevenLabs voices for embedding."
+
+      - name: Patch dispatcher radio processing and PTT chirps
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:GITHUB_WORKSPACE "BREACH-V13.cpp"
+          $source = [IO.File]::ReadAllText($path)
+
+          $playPattern = 'void play\(int c,const short\*p,int n,float vol\)\{.*?waveOutWrite\(ch\[c\],&hd\[c\],sizeof hd\[c\]\);\}'
+          $playRx = [regex]::new($playPattern, [Text.RegularExpressions.RegexOptions]::Singleline)
+          if ($playRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the V13 play() function." }
+          $playReplacement = @'
+          void play(int c,const short*p,int n,float vol,bool radio=false){
+           if(!ch[c]||!p||n<=0)return;
+           waveOutReset(ch[c]);
+           if(hd[c].dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(ch[c],&hd[c],sizeof hd[c]);
+           const int pre=radio?2400:0,post=radio?3600:0;
+           buf[c].assign(n+pre+post,0);
+           if(radio){
+            const float hpA=expf(-6.2831853f*320.f/24000.f);
+            const float lpA=1.f-expf(-6.2831853f*3000.f/24000.f);
+            float last=0,high=0,low=0,env=4200.f;
+            for(int i=0;i<n;i++){
+             float raw=(float)p[i]*vol;
+             high=hpA*(high+raw-last);last=raw;
+             low+=lpA*(high-low);
+             float level=fabsf(low);
+             env+=(level-env)*(level>env?.16f:.005f);
+             float sample=low;
+             if(env>8200.f)sample*=powf(8200.f/env,.72f);
+             sample=22500.f*tanhf(sample/22500.f);
+             sample+=(float)(rand()%301-150)*.7f;
+             sample=floorf(sample/20.f)*20.f;
+             buf[c][pre+i]=(short)max(-30000.f,min(30000.f,sample));
+            }
+            // Radio ON: a brief squelch click followed by a clear 930 Hz PTT chirp.
+            for(int i=0;i<pre;i++){
+             float t=(float)i/24000.f;
+             float s=0.f;
+             if(i<360)s=(float)(rand()%2001-1000)*(1.f-(float)i/360.f)*.50f;
+             else if(i<2040){
+              float u=(float)(i-360)/1680.f;
+              float a=sinf(3.14159265f*u);
+              s=sinf(6.2831853f*930.f*t)*5200.f*a+(float)(rand()%401-200)*.8f;
+             }else s=(float)(rand()%1001-500)*.22f;
+             buf[c][i]=(short)max(-9000.f,min(9000.f,s));
+            }
+            // Radio OFF: a lower 1180 Hz chirp and a short decaying static tail.
+            for(int i=0;i<post;i++){
+             float s=0.f;
+             if(i<240)s=(float)(rand()%2001-1000)*.30f;
+             else if(i<2160){
+              float u=(float)(i-240)/1920.f;
+              float a=sinf(3.14159265f*u);
+              s=sinf(6.2831853f*1180.f*(float)i/24000.f)*4700.f*a;
+             }else{
+              float fade=1.f-(float)(i-2160)/1440.f;
+              s=(float)(rand()%2001-1000)*fade*.32f;
+             }
+             buf[c][pre+n+i]=(short)max(-8000.f,min(8000.f,s));
+            }
+           }else{
+            for(int i=0;i<n;i++)buf[c][i]=(short)max(-32000.f,min(32000.f,p[i]*vol));
+           }
+           hd[c]={};
+           hd[c].lpData=(LPSTR)buf[c].data();
+           hd[c].dwBufferLength=(DWORD)(buf[c].size()*sizeof(short));
+           waveOutPrepareHeader(ch[c],&hd[c],sizeof hd[c]);
+           waveOutWrite(ch[c],&hd[c],sizeof hd[c]);
+          }
+          '@
+          $source = $playRx.Replace($source,$playReplacement,1)
+
+          $voicePattern = 'void voice\(int i\)\{.*?msgT=3;\}'
+          $voiceRx = [regex]::new($voicePattern,[Text.RegularExpressions.RegexOptions]::Singleline)
+          if ($voiceRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the V13 voice() function." }
+          $voiceReplacement = @'
+          void voice(int i){
+           HRSRC r=FindResourceA(0,MAKEINTRESOURCEA(100+i),(LPCSTR)RT_RCDATA);
+           if(!r)return;
+           HGLOBAL h=LoadResource(0,r);
+           const BYTE*d=(const BYTE*)LockResource(h);
+           DWORD size=SizeofResource(0,r),pos=12,chunk=0;
+           const short*pcm=0;int samples=0;
+           while(pos+8<=size){
+            memcpy(&chunk,d+pos+4,4);
+            if(chunk>size-pos-8)break;
+            if(!memcmp(d+pos,"data",4)){pcm=(const short*)(d+pos+8);samples=(int)(chunk/2);break;}
+            pos+=8+chunk+(chunk&1);
+           }
+           if(pcm&&samples>0){
+            bool radio=(i==22||i==23||(i>=32&&i<=40));
+            play(0,pcm,samples,1.3f,radio);
+           }
+           snprintf(msg,sizeof msg,"%s",LN[i]);msgT=3;
+          }
+          '@
+          $source = $voiceRx.Replace($source,$voiceReplacement,1)
+
+          $bangPattern = 'void bang\(float len,float vol\)\{.*?nx=nx<11\?nx\+1:3;\}'
+          $bangRx = [regex]::new($bangPattern,[Text.RegularExpressions.RegexOptions]::Singleline)
+          if ($bangRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the V13 bang() function." }
+          $bangReplacement = @'
+          void bang(float len,float vol){
+           static std::vector<short> s;
+           s.assign((int)(24000*len),0);
+           float low=0;
+           for(size_t i=0;i<s.size();i++){
+            float e=expf(-7.f*i/s.size());
+            low+=((rand()%2001-1000)-low)*.3f;
+            s[i]=(short)(low*e*30);
+           }
+           play(nx,s.data(),(int)s.size(),vol);
+           nx=nx<11?nx+1:3;
+          }
+          '@
+          $source = $bangRx.Replace($source,$bangReplacement,1)
+          [IO.File]::WriteAllText($path,$source,[Text.UTF8Encoding]::new($false))
+          Write-Host "Original ElevenLabs dialogue restored; dispatcher radio has band-limit, compression, static and PTT start/end chirps."
+
+      - name: Initialize MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile embedded audio and Windows EXE
+        shell: cmd
+        run: |
+          rc /nologo /fo voices.res voices.rc
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /utf-8 BREACH-V13.cpp voices.res /Fe:BREACH-Zero-Hour-V13-ElevenLabs-Radio.exe /link /SUBSYSTEM:WINDOWS opengl32.lib glu32.lib winmm.lib ole32.lib sapi.lib uuid.lib gdi32.lib user32.lib
+          if errorlevel 1 exit /b 1
+
+      - name: Verify EXE and create ZIP
+        shell: pwsh
+        run: |
+          $exe = Get-Item "BREACH-Zero-Hour-V13-ElevenLabs-Radio.exe"
+          if ($exe.Length -lt 1500000) { throw "EXE is too small; embedded ElevenLabs clips may be missing." }
+          Get-FileHash $exe.FullName -Algorithm SHA256
+          Compress-Archive -Path $exe.FullName -DestinationPath "BREACH-Zero-Hour-V13-ElevenLabs-Radio-Windows-x64.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BREACH-Zero-Hour-V13-ElevenLabs-Radio-Windows-x64
+          path: |
+            BREACH-Zero-Hour-V13-ElevenLabs-Radio.exe
+            BREACH-Zero-Hour-V13-ElevenLabs-Radio-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
