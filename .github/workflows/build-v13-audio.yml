@@ -1,0 +1,181 @@
+name: Build BREACH Zero Hour v13 (voices + radio)
+
+on:
+  push:
+    branches:
+      - build-v13-audio
+    paths:
+      - ".github/workflows/build-v13-audio.yml"
+      - "BREACH-V13.cpp"
+      - "vo.h"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out latest v13 source
+        uses: actions/checkout@v4
+
+      - name: Generate offline dialogue WAVs
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $header = [IO.File]::ReadAllText((Join-Path $env:GITHUB_WORKSPACE "vo.h"))
+          $matches = [regex]::Matches($header, '"((?:\\.|[^"\\])*)"')
+          $phrases = @($matches | ForEach-Object { [regex]::Unescape($_.Groups[1].Value) })
+          if ($phrases.Count -ne 52) {
+            throw "Expected 52 dialogue lines in vo.h, found $($phrases.Count)."
+          }
+
+          New-Item -ItemType Directory -Force -Path "voices" | Out-Null
+          $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $installed = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled })
+          if ($installed.Count -lt 1) { throw "No Windows SAPI voices are installed on this runner." }
+
+          $male = $installed | Where-Object { $_.VoiceInfo.Gender.ToString() -eq "Male" } | Select-Object -First 1
+          $female = $installed | Where-Object { $_.VoiceInfo.Gender.ToString() -eq "Female" } | Select-Object -First 1
+          $default = $installed[0]
+          $operatorIds = @(22,23,32,33,34,35,36,37,38,39,40)
+          $civilianIds = @(27,29,31,47,51)
+          $format = [System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(
+            24000,
+            [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,
+            [System.Speech.AudioFormat.AudioChannel]::Mono
+          )
+
+          Write-Host ("Available Windows voices: " + (($installed | ForEach-Object { $_.VoiceInfo.Name }) -join ", "))
+          $rc = [System.Collections.Generic.List[string]]::new()
+          $rc.Add("LANGUAGE 9, 1")
+          for ($i = 0; $i -lt $phrases.Count; $i++) {
+            $chosen = $default
+            if ($operatorIds -contains $i -and $male) {
+              $chosen = $male
+            } elseif ($civilianIds -contains $i -and $female) {
+              $chosen = $female
+            } elseif ($installed.Count -gt 1 -and ($i % 5 -eq 1)) {
+              $chosen = $installed[1]
+            }
+
+            $path = Join-Path "voices" ("{0}.wav" -f (100 + $i))
+            $synth.SelectVoice($chosen.VoiceInfo.Name)
+            $synth.Rate = 0
+            $synth.Volume = 92
+            $synth.SetOutputToWaveFile((Join-Path $env:GITHUB_WORKSPACE $path), $format)
+            $synth.Speak($phrases[$i])
+            $synth.SetOutputToNull()
+
+            $bytes = [IO.File]::ReadAllBytes($path)
+            if ($bytes.Length -lt 44 -or [Text.Encoding]::ASCII.GetString($bytes,0,4) -ne "RIFF") {
+              throw "Generated voice $i is not a valid WAV file."
+            }
+            if ([Text.Encoding]::ASCII.GetString($bytes,36,4) -ne "data") {
+              throw "Voice $i does not use the 44-byte PCM WAV header expected by the game."
+            }
+            $rc.Add(('{0} RCDATA "voices/{0}.wav"' -f (100 + $i)))
+          }
+          $synth.Dispose()
+          [IO.File]::WriteAllLines("voices.rc", $rc, [Text.UTF8Encoding]::new($false))
+          Write-Host "Generated and validated 52 embedded dialogue clips."
+
+      - name: Patch audio playback and dispatcher radio filter
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:GITHUB_WORKSPACE "BREACH-V13.cpp"
+          $source = [IO.File]::ReadAllText($path)
+
+          $playPattern = 'void play\(int c,const short\*p,int n,float vol\)\{.*?waveOutWrite\(ch\[c\],&hd\[c\],sizeof hd\[c\]\);\}'
+          $playRx = [regex]::new($playPattern, [Text.RegularExpressions.RegexOptions]::Singleline)
+          if ($playRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the v13 play() function." }
+          $playReplacement = @'
+          void play(int c,const short*p,int n,float vol,bool radio=false){
+           if(!ch[c]||!p||n<=0)return;
+           waveOutReset(ch[c]);if(hd[c].dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(ch[c],&hd[c],sizeof hd[c]);
+           const int pre=radio?240:0,post=radio?480:0;
+           buf[c].assign(n+pre+post,0);
+           if(radio){
+            const float hpA=expf(-6.2831853f*280.f/24000.f);
+            const float lpA=1.f-expf(-6.2831853f*3400.f/24000.f);
+            float last=0,high=0,low=0,env=4500.f;
+            for(int i=0;i<n;i++){
+             float raw=(float)p[i]*vol;
+             high=hpA*(high+raw-last);last=raw;
+             low+=lpA*(high-low);
+             float level=fabsf(low);env+=(level-env)*(level>env?.12f:.004f);
+             float sample=low;
+             if(env>9000.f)sample*=powf(9000.f/env,.68f);
+             sample=24000.f*tanhf(sample/24000.f);
+             sample+=(float)(rand()%401-200)*.5f;
+             sample=floorf(sample/24.f)*24.f;
+             buf[c][pre+i]=(short)max(-30000.f,min(30000.f,sample));
+            }
+            for(int i=0;i<pre;i++){float fade=1.f-(float)i/pre;buf[c][i]=(short)((rand()%2001-1000)*fade*.55f);}
+            for(int i=0;i<post;i++){float fade=1.f-(float)i/post;buf[c][pre+n+i]=(short)((rand()%2001-1000)*fade*.5f);}
+           }else{
+            for(int i=0;i<n;i++)buf[c][i]=(short)max(-32000.f,min(32000.f,p[i]*vol));
+           }
+           hd[c]={};hd[c].lpData=(LPSTR)buf[c].data();hd[c].dwBufferLength=(DWORD)(buf[c].size()*sizeof(short));
+           waveOutPrepareHeader(ch[c],&hd[c],sizeof hd[c]);waveOutWrite(ch[c],&hd[c],sizeof hd[c]);
+          }
+          '@
+          $source = $playRx.Replace($source, $playReplacement, 1)
+
+          $oldVoice = ' play(0,(const short*)(d+44),(SizeofResource(0,r)-44)/2,1.3f);'
+          if (-not $source.Contains($oldVoice)) { throw "Could not locate the v13 voice() playback call." }
+          $newVoice = ' bool radio=(i==22||i==23||(i>=32&&i<=40));' + [Environment]::NewLine +
+                      ' play(0,(const short*)(d+44),(SizeofResource(0,r)-44)/2,1.3f,radio);'
+          $source = $source.Replace($oldVoice, $newVoice)
+
+          $bangPattern = 'void bang\(float len,float vol\)\{.*?nx=nx<11\?nx\+1:3;\}'
+          $bangRx = [regex]::new($bangPattern, [Text.RegularExpressions.RegexOptions]::Singleline)
+          if ($bangRx.Matches($source).Count -ne 1) { throw "Could not uniquely locate the v13 bang() sound function." }
+          $bangReplacement = @'
+          void bang(float len,float vol){
+           static std::vector<short> s;
+           s.assign((int)(24000*len),0);
+           float low=0;
+           for(size_t i=0;i<s.size();i++){
+            float e=expf(-7.f*i/s.size());
+            low+=((rand()%2001-1000)-low)*.3f;
+            s[i]=(short)(low*e*30);
+           }
+           play(nx,s.data(),(int)s.size(),vol);
+           nx=nx<11?nx+1:3;
+          }
+          '@
+          $source = $bangRx.Replace($source, $bangReplacement, 1)
+          [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false))
+          Write-Host "Dispatcher-only radio processing enabled; the generated sound effects remain intact."
+
+      - name: Initialise MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile WAV resources and Windows executable
+        shell: cmd
+        run: |
+          rc /nologo /fo voices.res voices.rc
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /utf-8 BREACH-V13.cpp voices.res /Fe:BREACH-Zero-Hour-V13.exe /link /SUBSYSTEM:WINDOWS opengl32.lib glu32.lib winmm.lib ole32.lib sapi.lib uuid.lib gdi32.lib user32.lib
+          if errorlevel 1 exit /b 1
+
+      - name: Verify executable and bundle
+        shell: pwsh
+        run: |
+          $exe = Get-Item "BREACH-Zero-Hour-V13.exe"
+          if ($exe.Length -lt 1000000) { throw "The executable is unexpectedly small; embedded WAV resources may be missing." }
+          Get-FileHash $exe.FullName -Algorithm SHA256
+          Compress-Archive -Path $exe.FullName -DestinationPath "BREACH-Zero-Hour-V13-Windows-x64.zip" -Force
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: BREACH-Zero-Hour-V13-Windows-x64
+          path: |
+            BREACH-Zero-Hour-V13.exe
+            BREACH-Zero-Hour-V13-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
